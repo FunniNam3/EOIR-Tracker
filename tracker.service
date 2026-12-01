@@ -1,0 +1,27 @@
+[Unit]
+Description=Object tracker (yaw/pitch follow, headless)
+After=multi-user.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Change User and paths to match your Pi.
+User=pi
+Group=pi
+SupplementaryGroups=gpio video
+WorkingDirectory=/home/pi/tracker
+ExecStart=/usr/bin/python3 /home/pi/tracker/tracker.py --headless --auto-select 5
+Environment=PYTHONUNBUFFERED=1
+
+# Ctrl+C-style stop so the script's cleanup runs: the pitch axis lowers the
+# camera to zero before releasing the motor. SIGTERM would skip that.
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+# Restart after a crash, but not after a clean exit.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -10,6 +10,11 @@ At startup the pitch axis homes (lowers until the limit switch triggers), then
 moves to the start angle. On exit it lowers the camera back to zero before
 releasing the motor, so the camera doesn't drop.
 
+Low light: if the room lights go off, the camera switches to a low-light mode
+(longer exposures, contrast-enhanced grayscale, which suits IR illumination),
+the motors hold still, and the tracker searches for the last-seen target and
+resumes following when it finds it. The same happens when the lights return.
+
 Controls (with a display attached):
     SPACE / s : select the object under the center cursor
     r         : release the object (both motors stop and hold)
@@ -22,6 +27,7 @@ Pins (BCM):
 
 Usage:
     python3 tracker_yaw_pitch.py
+    python3 tracker_yaw_pitch.py --debug               # show debug output
     python3 tracker_yaw_pitch.py --no-yaw --no-pitch   # camera only
     python3 tracker_yaw_pitch.py --invert-yaw          # camera turns away horizontally
     python3 tracker_yaw_pitch.py --invert-pitch        # camera tilts away vertically
@@ -29,6 +35,7 @@ Usage:
 """
 
 import argparse
+import logging
 import math
 import sys
 import threading
@@ -37,6 +44,10 @@ from collections import deque
 
 import cv2
 import numpy as np
+
+# Debug output goes through this logger. It is only shown with --debug;
+# warnings and errors are always shown.
+log = logging.getLogger("tracker")
 
 # --------------------------------------------------------------------------
 # Hardware settings
@@ -68,6 +79,13 @@ LIMIT_PRESSED_LEVEL = None
 HOME_DELAY = 0.002         # seconds per step edge while homing (slow, safe)
 HOME_MAX_DEG = 200.0       # give up if the switch isn't hit within this travel
 HOME_BACKOFF_DEG = 2.0     # raise this far after hitting the switch; that spot is zero
+
+# Low-light handling / target re-acquisition
+DARK_FRAMES = 8            # consecutive dark frames before switching to low-light mode
+LIGHT_FRAMES = 15          # consecutive bright frames before switching back
+SEARCH_EVERY = 3           # try to re-acquire the target every N frames while searching
+TEMPLATE_REFRESH = 15      # refresh the stored target appearance every N tracked frames
+_clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
 
 
 def setup_limit_switch(GPIO):
@@ -168,10 +186,10 @@ class StepperAxis:
         """Move in the negative direction until the stop switch triggers, back off, call it zero."""
         if self.stop_switch is None:
             raise RuntimeError(f"{self.name}: no stop switch to home against")
-        print(f"Homing {self.name}: lowering until the limit switch triggers...")
+        log.debug("Homing %s: lowering until the limit switch triggers...", self.name)
 
         if self.stop_switch():
-            print("  Limit switch already pressed; backing off first.")
+            log.debug("  Limit switch already pressed; backing off first.")
         else:
             self._set_dir(False)
             time.sleep(0.01)
@@ -191,7 +209,7 @@ class StepperAxis:
             self._pulse_blocking(HOME_DELAY)
 
         self._position = 0
-        print(f"  {self.name} zeroed.")
+        log.debug("  %s zeroed.", self.name)
 
     def move_to_deg(self, target_deg, start_delay=0.002, min_delay=0.0006, ramp_steps=100):
         """Move to an absolute angle with a speed ramp (respects soft limits and the stop switch)."""
@@ -212,7 +230,7 @@ class StepperAxis:
         ramp = min(ramp_steps, steps // 2)
         for i in range(steps):
             if not positive and self.stop_switch is not None and self.stop_switch():
-                print(f"  {self.name}: limit switch hit; stopping.")
+                log.debug("  %s: limit switch hit; stopping.", self.name)
                 return
             if ramp > 0 and i < ramp:
                 frac = i / ramp
@@ -288,10 +306,10 @@ class StepperAxis:
             self._thread.join(timeout=1.0)
         try:
             if park_deg is not None:
-                print(f"Parking {self.name} at {park_deg:.0f} deg before releasing...")
+                log.debug("Parking %s at %.0f deg before releasing...", self.name, park_deg)
                 self.move_to_deg(park_deg)
         except Exception as e:
-            print(f"Warning: could not park {self.name}: {e}", file=sys.stderr)
+            log.warning("Could not park %s: %s", self.name, e)
         finally:
             try:
                 self._set_enabled(False)  # release the motor
@@ -396,23 +414,21 @@ class PiCameraSource:
             from picamera2 import Picamera2
             from libcamera import Transform
         except ImportError:
-            print(
-                "Error: picamera2 not found. Install with:\n"
+            log.error(
+                "picamera2 not found. Install with:\n"
                 "  sudo apt install -y python3-picamera2\n"
-                "(and if using a venv, create it with --system-site-packages)",
-                file=sys.stderr,
+                "(and if using a venv, create it with --system-site-packages)"
             )
             sys.exit(1)
 
         try:
             self.cam = Picamera2(camera_num)
         except Exception as e:
-            print(
-                f"Error: could not open the CSI camera ({e}).\n"
+            log.error(
+                "Could not open the CSI camera (%s).\n"
                 "Check the ribbon cable (contacts facing the right way, pushed in fully),\n"
                 "run 'rpicam-hello --list-cameras', and try adding 'dtoverlay=imx219' to\n"
-                "/boot/firmware/config.txt, then reboot.",
-                file=sys.stderr,
+                "/boot/firmware/config.txt, then reboot.", e
             )
             sys.exit(1)
 
@@ -423,17 +439,52 @@ class PiCameraSource:
             transform=Transform(hflip=hflip, vflip=vflip),
             buffer_count=4,
         )
+        self.fps = fps
+        self._lux = None
+        self.level_is_lux = True
         self.cam.configure(config)
         self.cam.start()
         time.sleep(1.0)  # let auto-exposure / white balance settle
 
     def read(self):
-        frame = self.cam.capture_array("main")
+        request = self.cam.capture_request()
+        try:
+            frame = request.make_array("main").copy()
+            self._lux = request.get_metadata().get("Lux")
+        finally:
+            request.release()
         if frame is None:
             return False, None
         if frame.ndim == 3 and frame.shape[2] == 4:
             frame = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
         return True, np.ascontiguousarray(frame)
+
+    def light_level(self, frame):
+        """Scene light estimate. Uses libcamera's exposure-compensated Lux when
+        available (so auto-exposure brightening doesn't hide a dark room)."""
+        if self._lux is not None:
+            self.level_is_lux = True
+            return float(self._lux)
+        self.level_is_lux = False
+        return float(np.mean(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)[::4, ::4]))
+
+    def set_low_light(self, on):
+        """Allow longer exposures (lower frame rate) in the dark."""
+        try:
+            from libcamera import controls
+            normal = int(1e6 / self.fps)
+            if on:
+                self.cam.set_controls({
+                    "AeExposureMode": controls.AeExposureModeEnum.Long,
+                    "FrameDurationLimits": (normal, 100000),   # down to 10 fps
+                })
+            else:
+                self.cam.set_controls({
+                    "AeExposureMode": controls.AeExposureModeEnum.Normal,
+                    "FrameDurationLimits": (normal, normal),
+                })
+        except Exception as e:
+            log.warning("Could not change camera low-light settings: %s", e)
 
     def release(self):
         try:
@@ -456,11 +507,20 @@ class CvCaptureSource:
         else:
             self.cap = cv2.VideoCapture(source)
         if not self.cap.isOpened():
-            print(f"Error: could not open video source '{source}'", file=sys.stderr)
+            log.error("Could not open video source '%s'", source)
             sys.exit(1)
+
+    level_is_lux = False
 
     def read(self):
         return self.cap.read()
+
+    def light_level(self, frame):
+        """Mean grayscale brightness (0-255); USB sources have no lux estimate."""
+        return float(np.mean(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)[::4, ::4]))
+
+    def set_low_light(self, on):
+        pass  # no exposure control through plain OpenCV capture
 
     def release(self):
         self.cap.release()
@@ -563,6 +623,62 @@ def initial_box_at_center(frame, box_size=120, refine=True):
         return default_box
 
 
+def to_gray_eq(img):
+    """Contrast-equalized grayscale; comparable between lit and dark scenes."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    return _clahe.apply(gray)
+
+
+def ir_cast_score(frame):
+    """
+    How purple the whole frame is: mean of (R+B)/2 - G on a subsampled image.
+    Without an IR-cut filter, IR illumination washes the scene purple/pink, so a
+    high score means "lit by IR", even though the frame can be bright.
+    """
+    s = frame[::8, ::8].astype(np.int16)
+    return float(np.mean((s[..., 2] + s[..., 0]) / 2.0 - s[..., 1]))
+
+
+def enhance(frame):
+    """Low-light view: equalized grayscale as a 3-channel image for the tracker."""
+    return cv2.cvtColor(to_gray_eq(frame), cv2.COLOR_GRAY2BGR)
+
+
+def crop_template(frame, box):
+    """Equalized grayscale crop of the target, or None if the box is too small."""
+    h, w = frame.shape[:2]
+    x, y, bw, bh = box
+    x0, y0 = max(int(x), 0), max(int(y), 0)
+    x1, y1 = min(int(x + bw), w), min(int(y + bh), h)
+    if x1 - x0 < 16 or y1 - y0 < 16:
+        return None
+    return to_gray_eq(frame[y0:y1, x0:x1]).copy()
+
+
+def find_template(frame, template, thresh, scales=(0.8, 0.9, 1.0, 1.12, 1.25)):
+    """
+    Look for the stored target appearance anywhere in the frame (multi-scale
+    normalized cross-correlation on a half-size image to keep it cheap on a Pi).
+    Returns ((x, y, w, h), score) or (None, best_score).
+    """
+    if template is None:
+        return None, 0.0
+    small = cv2.resize(to_gray_eq(frame), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    best_score, best_box = -1.0, None
+    for s in scales:
+        t = cv2.resize(template, None, fx=0.5 * s, fy=0.5 * s, interpolation=cv2.INTER_AREA)
+        th, tw = t.shape[:2]
+        if th < 8 or tw < 8 or th > small.shape[0] or tw > small.shape[1]:
+            continue
+        res = cv2.matchTemplate(small, t, cv2.TM_CCOEFF_NORMED)
+        _, score, _, loc = cv2.minMaxLoc(res)
+        if score > best_score:
+            best_score, best_box = score, (loc[0] * 2, loc[1] * 2, tw * 2, th * 2)
+    if best_box is None or best_score < thresh:
+        return None, best_score
+    return best_box, best_score
+
+
 # --------------------------------------------------------------------------
 # Drawing helpers
 # --------------------------------------------------------------------------
@@ -612,6 +728,8 @@ def axis_command(err_px, size_px, fov_deg, kp, deadband_px, invert):
 # --------------------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(description="Object tracker + yaw/pitch follow (Raspberry Pi / UC-439)")
+    parser.add_argument("--debug", action="store_true",
+                        help="show debug output (tracking positions, motor/homing status, etc.)")
     parser.add_argument("--source", default="csi",
                         help="'csi' (UC-439 on the ribbon port, default), 'usb0' for a USB "
                              "webcam, or a video file path")
@@ -633,13 +751,30 @@ def main():
     parser.add_argument("--auto-select", type=float, default=0.0, metavar="SECONDS",
                         help="automatically select the object under the cursor after N seconds")
     parser.add_argument("--print-every", type=int, default=1,
-                        help="print the position every N frames (default 1)")
+                        help="log the position every N frames in debug mode (default 1)")
     parser.add_argument("--trig", type=int, default=6, help="ultrasonic TRIG pin (BCM)")
     parser.add_argument("--echo", type=int, default=5, help="ultrasonic ECHO pin (BCM)")
     parser.add_argument("--no-sensor", action="store_true",
                         help="run without the ultrasonic sensor")
     parser.add_argument("--deadband", type=float, default=20.0,
                         help="pixels from center within which the camera doesn't move (default 20)")
+
+    low = parser.add_argument_group("low light / re-acquisition")
+    low.add_argument("--no-low-light", action="store_true",
+                     help="don't switch to low-light mode when the lights go off")
+    low.add_argument("--dark-lux", type=float, default=8.0,
+                     help="CSI camera: scene lux below which low-light mode starts (default 8)")
+    low.add_argument("--dark-mean", type=float, default=30.0,
+                     help="other sources: mean brightness (0-255) below which low-light "
+                          "mode starts (default 30)")
+    low.add_argument("--ir-cast", type=float, default=12.0,
+                     help="purple-cast score ((R+B)/2 - G, mean over the frame) above which the "
+                          "scene counts as IR-lit and low-light mode is kept on even though the "
+                          "frame is bright; 0 disables (default 12; tune with --debug)")
+    low.add_argument("--reacquire-thresh", type=float, default=0.55,
+                     help="match score (0-1) needed to accept a re-acquired target (default 0.55)")
+    low.add_argument("--reacquire-timeout", type=float, default=15.0,
+                     help="seconds to search for a lost target before giving up (default 15)")
 
     yaw = parser.add_argument_group("yaw control (left/right)")
     yaw.add_argument("--no-yaw", action="store_true", help="don't move the yaw motor")
@@ -669,14 +804,19 @@ def main():
                        help="maximum pitch step rate in steps/s (default 500)")
     pitch.add_argument("--pitch-accel", type=float, default=1500.0,
                        help="pitch acceleration limit in steps/s^2 (default 1500)")
-    pitch.add_argument("--pitch-start", type=float, default=90.0,
-                       help="angle above the limit switch to move to after homing (default 90)")
+    pitch.add_argument("--pitch-start", type=float, default=15.0,
+                       help="angle above the limit switch to move to after homing (default 15)")
     pitch.add_argument("--pitch-max", type=float, default=180.0,
                        help="maximum pitch angle above zero, in degrees (default 180)")
     args = parser.parse_args()
 
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.WARNING,
+        format="[%(levelname)s] %(message)s" if args.debug else "%(message)s",
+    )
+
     if args.headless and args.auto_select <= 0:
-        print("Note: --headless has no keyboard input; setting --auto-select 5", file=sys.stderr)
+        log.warning("Note: --headless has no keyboard input; setting --auto-select 5")
         args.auto_select = 5.0
 
     sensor = None
@@ -690,10 +830,9 @@ def main():
             try:
                 sensor = UltrasonicSensor(args.trig, args.echo)
             except Exception as e:
-                print(
-                    f"Warning: ultrasonic sensor unavailable ({e}); continuing without it.\n"
-                    "On Raspberry Pi 5 install: sudo apt install python3-rpi-lgpio",
-                    file=sys.stderr,
+                log.warning(
+                    "Ultrasonic sensor unavailable (%s); continuing without it.\n"
+                    "On Raspberry Pi 5 install: sudo apt install python3-rpi-lgpio", e
                 )
 
         # Yaw motor (optional)
@@ -707,9 +846,8 @@ def main():
                 )
                 yaw_motor.start()
             except Exception as e:
-                print(f"Warning: yaw motor unavailable ({e}); continuing without it.\n"
-                      "On Raspberry Pi 5 install: sudo apt install python3-rpi-lgpio",
-                      file=sys.stderr)
+                log.warning("Yaw motor unavailable (%s); continuing without it.\n"
+                            "On Raspberry Pi 5 install: sudo apt install python3-rpi-lgpio", e)
 
         # Pitch motor (optional): home to the limit switch, then go to the start angle
         if not args.no_pitch:
@@ -725,11 +863,11 @@ def main():
                 )
                 pitch_motor.home()
                 time.sleep(0.5)
-                print(f"Moving pitch to {args.pitch_start:.0f} deg...")
+                log.debug("Moving pitch to %.0f deg...", args.pitch_start)
                 pitch_motor.move_to_deg(args.pitch_start)
                 pitch_motor.start()
             except Exception as e:
-                print(f"Warning: pitch disabled ({e}).", file=sys.stderr)
+                log.warning("Pitch disabled (%s).", e)
                 if pitch_motor is not None:
                     pitch_motor.release()   # no parking: position isn't trustworthy
                 pitch_motor = None
@@ -738,21 +876,31 @@ def main():
 
         tracker = None
         tracking = False
+        searching = False       # target lost; looking for it again
+        lost_since = 0.0
+        template = None         # last-seen appearance of the target
+        template_age = 0
+        last_box = None
+        low_light = False
+        dark_count = light_count = 0
         frame_idx = 0
         window = "Object Tracker"
         start_time = time.time()
         fps_t0, fps_frames, fps_val = time.time(), 0, 0.0
 
         if args.headless:
-            print(f"Headless mode: will select the object under the cursor in {args.auto_select:.0f}s. Ctrl+C to quit.")
+            log.debug("Headless mode: will select the object under the cursor in %.0fs. Ctrl+C to quit.",
+                      args.auto_select)
         else:
-            print("SPACE/s = select object under cursor | r = reset | q/ESC = quit")
+            log.debug("SPACE/s = select object under cursor | r = reset | q/ESC = quit")
 
         def select_object(frame):
+            nonlocal template, template_age, last_box, searching
             box = initial_box_at_center(frame, args.box_size, refine=not args.no_refine)
             trk = create_tracker(args.tracker)
             trk.init(frame, box)
-            print(f"Selected object, initial box (x, y, w, h) = {box}")
+            template, template_age, last_box, searching = crop_template(frame, box), 0, box, False
+            log.debug("Selected object, initial box (x, y, w, h) = %s", box)
             return trk
 
         while True:
@@ -766,6 +914,41 @@ def main():
                 fps_val = fps_frames / (now - fps_t0)
                 fps_t0, fps_frames = now, 0
 
+            # Lights on/off detection (debounced, with hysteresis).
+            if not args.no_low_light:
+                level = src.light_level(frame)
+                cast = ir_cast_score(frame)
+                enter = args.dark_lux if src.level_is_lux else args.dark_mean
+                use_cast = args.ir_cast > 0
+                # The IR lamps that come on when the room lights go off make the scene
+                # bright (and purple), so brightness alone would end low-light mode.
+                # A strong purple cast counts as "dark" too.
+                ir_lit = use_cast and cast > args.ir_cast
+                if args.debug and frame_idx % 30 == 0:
+                    log.debug("light level %.1f, purple cast %.1f%s", level, cast,
+                              " (IR)" if ir_lit else "")
+                if not low_light:
+                    dark_count = dark_count + 1 if (level < enter or ir_lit) else 0
+                    switch = dark_count >= DARK_FRAMES
+                else:
+                    bright = level > enter * 2 and not (use_cast and cast > args.ir_cast * 0.6)
+                    light_count = light_count + 1 if bright else 0
+                    switch = light_count >= LIGHT_FRAMES
+                if switch:
+                    low_light = not low_light
+                    dark_count = light_count = 0
+                    src.set_low_light(low_light)
+                    log.debug("Lights %s (level %.1f): %s low-light mode",
+                              "off" if low_light else "on", level,
+                              "entering" if low_light else "leaving")
+                    if tracking:
+                        # The tracker's model is stale after a lighting change: re-find the target.
+                        tracker, tracking = None, False
+                        if template is not None:
+                            searching, lost_since = True, now
+
+            work = enhance(frame) if low_light else frame
+
             distance = sensor.distance if sensor is not None else None
             frame_h, frame_w = frame.shape[:2]
             yaw_rate = 0.0      # deg/s for this frame; 0 unless we have a target
@@ -773,14 +956,15 @@ def main():
             yaw_err = pitch_err = None
 
             # Auto-select (useful when headless)
-            if not tracking and args.auto_select > 0 and now - start_time >= args.auto_select:
-                tracker = select_object(frame)
+            if (not tracking and not searching and args.auto_select > 0
+                    and now - start_time >= args.auto_select):
+                tracker = select_object(work)
                 tracking = True
 
-            display = frame.copy() if not args.headless else None
+            display = work.copy() if not args.headless else None
 
             if tracking:
-                found, box = tracker.update(frame)
+                found, box = tracker.update(work)
                 if found:
                     x, y, bw, bh = [int(v) for v in box]
                     cx, cy = x + bw // 2, y + bh // 2
@@ -791,25 +975,49 @@ def main():
                     pitch_rate, pitch_err = axis_command(
                         frame_h / 2.0 - cy, frame_h, args.vfov, args.pitch_kp,
                         args.deadband, args.invert_pitch)
+                    last_box = (x, y, bw, bh)
+                    template_age += 1
+                    if template is None or template_age >= TEMPLATE_REFRESH:
+                        fresh = crop_template(work, last_box)
+                        if fresh is not None:
+                            template, template_age = fresh, 0
                     label = f"center=({cx}, {cy}) box=({x}, {y}, {bw}, {bh})"
-                    if frame_idx % args.print_every == 0:
+                    if args.debug and frame_idx % args.print_every == 0:
                         dist_str = f" distance={distance:.1f} cm" if distance is not None else ""
                         yaw_str = f" yaw_err={yaw_err:+.1f}" if yaw_motor is not None else ""
                         pitch_str = f" pitch_err={pitch_err:+.1f}" if pitch_motor is not None else ""
-                        print(f"frame {frame_idx}: {label}{dist_str}{yaw_str}{pitch_str}")
+                        log.debug("frame %d: %s%s%s%s", frame_idx, label, dist_str, yaw_str, pitch_str)
                     if display is not None:
                         cv2.rectangle(display, (x, y), (x + bw, y + bh), (0, 255, 0), 2)
                         cv2.circle(display, (cx, cy), 4, (0, 255, 0), -1)
                         put_text(display, "TRACKING", (10, 25), (0, 255, 0))
                         put_text(display, label, (10, 50))
                 else:
-                    if display is not None:
-                        put_text(display, "TARGET LOST - press 'r' to reselect", (10, 25), (0, 0, 255))
-                    print(f"frame {frame_idx}: target lost")
-                    if args.headless:
-                        # Nothing to press; go back to selecting automatically.
-                        tracker, tracking = None, False
+                    log.debug("frame %d: target lost", frame_idx)
+                    tracker, tracking = None, False
+                    if template is not None:
+                        searching, lost_since = True, now   # motors hold still while searching
+                    else:
                         start_time = time.time()
+            elif searching:
+                waited = now - lost_since
+                if display is not None:
+                    put_text(display, f"TARGET LOST - searching ({waited:.0f}s), 'r' to cancel",
+                             (10, 25), (0, 165, 255))
+                if frame_idx % SEARCH_EVERY == 0:
+                    box, score = find_template(work, template, args.reacquire_thresh)
+                    if box is not None:
+                        try:
+                            tracker = create_tracker(args.tracker)
+                            tracker.init(work, box)
+                            tracking, searching, last_box, template_age = True, False, box, 0
+                            log.debug("Reacquired target at %s (score %.2f)", box, score)
+                        except cv2.error as e:
+                            log.debug("Reacquire init failed: %s", e)
+                if searching and waited > args.reacquire_timeout:
+                    log.debug("Gave up searching for the target after %.0fs", waited)
+                    searching, template = False, None
+                    start_time = time.time()   # headless: go back to auto-select
             elif display is not None:
                 put_text(display, "Aim cursor at object and press SPACE to select", (10, 25))
 
@@ -832,23 +1040,26 @@ def main():
                     put_text(display, f"YAW {yaw_motor.position_deg:+.1f} deg",
                              (10, line), (255, 200, 0), 0.5)
                 put_text(display, f"{fps_val:.1f} FPS", (10, frame_h - 10), (255, 255, 0), 0.5)
+                if low_light:
+                    put_text(display, "LOW LIGHT", (frame_w - 110, 25), (0, 165, 255), 0.5)
                 cv2.imshow(window, display)
 
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
                 elif key in (ord(" "), ord("s")) and not tracking:
-                    tracker = select_object(frame)
+                    tracker = select_object(work)
                     tracking = True
                 elif key == ord("r"):
                     tracker, tracking = None, False
+                    searching, template = False, None
                     if yaw_motor is not None:
                         yaw_motor.set_rate_dps(0.0)
                     if pitch_motor is not None:
                         pitch_motor.set_rate_dps(0.0)
-                    print("Tracking reset")
+                    log.debug("Tracking reset")
     except KeyboardInterrupt:
-        print("\nStopped.")
+        log.debug("Stopped.")
     finally:
         if yaw_motor is not None:
             yaw_motor.release()
