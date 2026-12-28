@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "EOIR Symbol Library") (type "KiCad") (uri "${KIPRJMOD}/EOIR Symbol Library") (options "") (descr ""))
+)
